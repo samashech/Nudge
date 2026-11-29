@@ -17,12 +17,14 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "nudge"
 SOURCES = DATA / "sources"
@@ -97,13 +99,34 @@ def mutate_config(fn):
 
 
 def fix(src):
-    """Bring cards written by older versions to the current shape."""
+    """Bring cards and sources written by older versions to the current shape."""
     for c in src["cards"]:
         if c.pop("kind", None) == "question" and not c.get("question"):
             c["question"], c["body"] = c.get("body", ""), c.get("answer", "")
         if c.pop("shown", 0) and not c.get("learned"):
             c["learned"] = c.get("last") or time.time()
+    if src.get("type") == "playlist":
+        src.setdefault("videos", [])
+        for v in src["videos"]:
+            v.setdefault("watched", [])
+            v.setdefault("cards_status", "pending")
     return src
+
+
+def playlist_video(src, vid):
+    """Return the video entry matching vid inside a playlist source, or None."""
+    if not vid:
+        return None
+    return next((v for v in src.get("videos", []) if v.get("id") == vid), None)
+
+
+def has_watched(src):
+    """True when at least some part of the source has been watched (always True for projects)."""
+    if src.get("type") == "playlist":
+        return any(v.get("watched") for v in src.get("videos", []))
+    if src.get("type") == "video":
+        return bool(src.get("watched"))
+    return True
 
 
 def load_sources():
@@ -237,6 +260,37 @@ def chunks(text, size):
 
 # ---------- youtube ----------
 
+AUTO_PLAYLISTS = ("RD", "WL", "LL", "LM")
+
+
+class NoSubtitlesError(Exception):
+    pass
+
+
+def is_real_playlist_id(pid):
+    return bool(pid) and len(pid) >= 10 and not pid.startswith(AUTO_PLAYLISTS)
+
+
+def parse_youtube_url(url):
+    """Return (playlist_id_or_None, video_id_or_None) for a YouTube URL."""
+    u = urlparse(str(url).strip())
+    q = parse_qs(u.query)
+    pid = (q.get("list") or [None])[0]
+    vid = (q.get("v") or [None])[0]
+    host = u.netloc.lower()
+    parts = [p for p in u.path.split("/") if p]
+    if not vid:
+        if "youtu.be" in host and parts:
+            vid = parts[0]
+        elif len(parts) >= 2 and parts[0] in ("shorts", "live", "embed"):
+            vid = parts[1]
+    if parts and parts[0] == "playlist":
+        if pid and pid not in ("WL", "LL", "LM"):
+            return pid, None
+        return None, None
+    return (pid if is_real_playlist_id(pid) else None), vid
+
+
 def fmt_ts(sec):
     sec = int(sec)
     h, m, s = sec // 3600, sec % 3600 // 60, sec % 60
@@ -250,7 +304,7 @@ def parse_ts(ref):
     return int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
 
 
-def fetch_transcript(url):
+def _fetch_transcript(url):
     """Return (video_id, title, duration_sec, transcript with [m:ss] markers)."""
     with tempfile.TemporaryDirectory() as tmp:
         meta = None
@@ -262,13 +316,13 @@ def fetch_transcript(url):
                  "--print", "%(id)s\t%(duration)s\t%(title)s", url],
                 capture_output=True, text=True)
             if r.returncode != 0 and not r.stdout.strip():
-                sys.exit(f"yt-dlp failed: {r.stderr.strip()[-400:]}")
+                raise RuntimeError(f"yt-dlp failed: {r.stderr.strip()[-400:]}")
             meta = r.stdout.strip().splitlines()[-1].split("\t", 2)
             files = sorted(Path(tmp).glob("*.json3"))
             if files:
                 break
         else:
-            sys.exit("No subtitles/auto-captions found for this video.")
+            raise NoSubtitlesError("No subtitles/auto-captions found for this video.")
         events = json.loads(files[0].read_text()).get("events", [])
     vid, dur, title = meta
     out, last_mark, line = [], -999, []
@@ -291,24 +345,247 @@ def fetch_transcript(url):
     return vid, title, dur, "\n".join(out)
 
 
-def add_video(url):
-    print("Fetching transcript...")
-    vid, title, dur, transcript = fetch_transcript(url)
+def fetch_transcript(url):
+    try:
+        return _fetch_transcript(url)
+    except (NoSubtitlesError, RuntimeError) as e:
+        sys.exit(str(e))
+
+
+def _fetch_playlist(url):
+    """Return (playlist_id, playlist_title, list_of_video_dicts) via flat yt-dlp extraction."""
+    pid, _ = parse_youtube_url(url)
+    pl_url = f"https://www.youtube.com/playlist?list={pid}" if pid else url
+    r = subprocess.run(
+        ["yt-dlp", "--flat-playlist", "--yes-playlist", "--dump-single-json", pl_url],
+        capture_output=True, text=True)
+    if r.returncode != 0 and not r.stdout.strip():
+        raise RuntimeError(f"yt-dlp failed: {r.stderr.strip()[-400:]}")
+    try:
+        data = json.loads(r.stdout)
+    except ValueError as e:
+        raise RuntimeError(f"yt-dlp returned invalid playlist JSON: {e}")
+    pid = data.get("id") or pid
+    if not pid:
+        raise RuntimeError("Could not determine playlist ID.")
+    pl_title = (data.get("title") or "").strip() or f"Playlist {pid}"
+    skip_titles = {"[deleted video]", "[private video]", "deleted video", "private video"}
+    seen, videos = set(), []
+    for entry in data.get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        vid = entry.get("id")
+        vtitle = (entry.get("title") or "").strip()
+        if not vid or vid in seen or vtitle.lower() in skip_titles:
+            continue
+        seen.add(vid)
+        try:
+            dur = float(entry.get("duration") or 0)
+        except (TypeError, ValueError):
+            dur = 0.0
+        videos.append({
+            "id": vid,
+            "title": vtitle or vid,
+            "url": f"https://www.youtube.com/watch?v={vid}&list={pid}",
+            "duration": dur,
+            "watched": [],
+            "cards_status": "pending",
+        })
+    if not videos:
+        raise RuntimeError("No playable videos found in this playlist.")
+    return pid, pl_title, videos
+
+
+def fetch_playlist(url):
+    try:
+        return _fetch_playlist(url)
+    except RuntimeError as e:
+        sys.exit(str(e))
+
+
+def video_cards_from_transcript(title, dur, transcript, playlist_ctx=None, avoid=(), quiet=False):
     parts = list(chunks(transcript, CHUNK_CHARS))
     per_part = max(6, min(30, round(max(dur, 600) / 150 / len(parts))))  # ~1 card / 2.5 min
     cards = []
     for i, part in enumerate(parts, 1):
-        print(f"Writing cards {i}/{len(parts)} ({title[:50]})...")
+        if not quiet:
+            print(f"Writing cards {i}/{len(parts)} ({title[:50]})...")
         prompt = CARD_RULES.format(
             n=per_part,
             ref_hint='the nearest [m:ss] timestamp from the transcript, e.g. "12:30"')
-        prompt += f"\nThe material below is a transcript of the video \"{title}\"."
+        if playlist_ctx:
+            pl_title, idx, total = playlist_ctx
+            prompt += f'\nThe material below is lecture {idx} of {total} ("{title}") from the playlist "{pl_title}".'
+        else:
+            prompt += f'\nThe material below is a transcript of the video "{title}".'
+        if avoid:
+            prompt += "\nThese ideas are already covered in earlier lectures, do not repeat them: " + "; ".join(avoid[-60:])
         cards += ask_cards(prompt, part)
+    return cards
+
+
+def add_video(url):
+    print("Fetching transcript...")
+    vid, title, dur, transcript = fetch_transcript(url)
+    cards = video_cards_from_transcript(title, dur, transcript)
     src = {"id": vid, "type": "video", "title": title,
            "url": f"https://www.youtube.com/watch?v={vid}",
            "duration": dur, "watched": [], "cards": cards, "added": time.time(),
            "_transcript": transcript}
     return src
+
+
+def generate_playlist_video_cards(pid, vid, quiet=False):
+    """Fetch transcript and generate cards for one video inside a playlist source."""
+    src = load_source(pid)
+    if not src or src.get("type") != "playlist":
+        return 0
+    found = next(((i, v) for i, v in enumerate(src["videos"], 1) if v["id"] == vid), None)
+    if not found:
+        return 0
+    idx, v = found
+    if v.get("cards_status") == "done":
+        return 0
+    mutate_source(pid, lambda s: (pv := playlist_video(s, vid)) and pv.update(cards_tried=time.time()))
+    if not quiet:
+        print(f"Fetching transcript for #{idx}: {v['title'][:50]}...")
+    try:
+        _, _, dur, transcript = _fetch_transcript(f"https://www.youtube.com/watch?v={vid}")
+    except NoSubtitlesError as e:
+        mutate_source(pid, lambda s: (pv := playlist_video(s, vid)) and pv.update(cards_status="no_subs"))
+        if not quiet:
+            print(f"Skipping #{idx} ({v['title'][:40]}): {e}")
+        return 0
+    except (RuntimeError, SystemExit) as e:
+        mutate_source(pid, lambda s: (pv := playlist_video(s, vid)) and pv.update(cards_status="failed"))
+        print(f"playlist transcript failed ({vid}): {e}", flush=True)
+        return 0
+    SOURCES.mkdir(parents=True, exist_ok=True)
+    transcript_path(vid).write_text(transcript)
+    avoid = [c["title"] for c in src["cards"]]
+    try:
+        new_cards = video_cards_from_transcript(
+            v["title"], v.get("duration") or dur, transcript,
+            playlist_ctx=(src["title"], idx, len(src["videos"])), avoid=avoid, quiet=quiet)
+    except SystemExit as e:
+        mutate_source(pid, lambda s: (pv := playlist_video(s, vid)) and pv.update(cards_status="failed"))
+        print(f"playlist cards failed ({vid}): {e}", flush=True)
+        return 0
+    for c in new_cards:
+        c["video_id"], c["video_title"], c["video_idx"] = vid, v["title"], idx
+
+    def upd(s):
+        pv = playlist_video(s, vid)
+        if not pv or pv.get("cards_status") == "done":
+            return
+        s["cards"] += new_cards
+        if dur and not pv.get("duration"):
+            pv["duration"] = dur
+        pv["cards_status"] = "done"
+
+    mutate_source(pid, upd)
+    if quiet and new_cards:
+        print(f"playlist: {len(new_cards)} cards for #{idx} {v['title'][:45]}", flush=True)
+    return len(new_cards)
+
+
+def add_playlist(url, current_vid=None, watched=None, pending_map=None):
+    pid, url_vid = parse_youtube_url(url)
+    current_vid = current_vid or url_vid
+    if not pid:
+        sys.exit("Not a valid YouTube playlist URL.")
+    print("Fetching playlist...")
+    pid, pl_title, videos = fetch_playlist(f"https://www.youtube.com/playlist?list={pid}")
+    now = time.time()
+    old = load_source(pid)
+    old_by_id = {v["id"]: v for v in old.get("videos", [])} if old and old.get("type") == "playlist" else {}
+    existing_videos = {s["id"]: s for s in load_sources() if s.get("type") == "video"}
+    new_idx = {v["id"]: i for i, v in enumerate(videos, 1)}
+    cards = [dict(c) for c in old.get("cards", [])] if old and old.get("type") == "playlist" else []
+    for c in cards:
+        if c.get("video_id") in new_idx:
+            c["video_idx"] = new_idx[c["video_id"]]
+    absorbed_ids = []
+
+    for idx, v in enumerate(videos, 1):
+        ov = old_by_id.get(v["id"])
+        if ov:
+            v["watched"] = list(ov.get("watched", []))
+            v["cards_status"] = ov.get("cards_status", "pending")
+            for k in ("last_seen", "last_pos", "cards_tried"):
+                if ov.get(k) is not None:
+                    v[k] = ov[k]
+            if ov.get("duration") and not v.get("duration"):
+                v["duration"] = ov["duration"]
+        sv = existing_videos.get(v["id"])
+        if sv:
+            for seg in sv.get("watched", []):
+                v["watched"] = merge(v["watched"], seg)
+            if sv.get("last_seen", 0) >= v.get("last_seen", 0):
+                if sv.get("last_seen"):
+                    v["last_seen"] = sv["last_seen"]
+                if sv.get("last_pos") is not None:
+                    v["last_pos"] = sv["last_pos"]
+            if sv.get("duration") and not v.get("duration"):
+                v["duration"] = sv["duration"]
+            if v.get("cards_status") != "done" and sv.get("cards"):
+                for c in sv["cards"]:
+                    cc = dict(c)
+                    cc["video_id"], cc["video_title"], cc["video_idx"] = v["id"], v["title"], idx
+                    cards.append(cc)
+                v["cards_status"] = "done"
+            absorbed_ids.append(sv["id"])
+        if current_vid and v["id"] == current_vid and watched:
+            for seg in watched:
+                v["watched"] = merge(v["watched"], seg)
+            v["last_seen"] = max(v.get("last_seen", 0), now)
+        if pending_map is not None:
+            for pk in [k for k in list(pending_map) if norm(k) == norm(v["title"])]:
+                for seg in pending_map.pop(pk):
+                    v["watched"] = merge(v["watched"], seg)
+                v["last_seen"] = max(v.get("last_seen", 0), now)
+
+    src = {
+        "id": pid,
+        "type": "playlist",
+        "title": pl_title,
+        "url": f"https://www.youtube.com/playlist?list={pid}",
+        "videos": videos,
+        "cards": cards,
+        "added": old.get("added", now) if old else now,
+    }
+    if old:
+        for k in ("tests", "last_card", "last_seen", "last_video", "last_pos", "reminders", "reminded", "dropped"):
+            if k in old:
+                src[k] = old[k]
+    watched_vs = [v for v in videos if v.get("watched")]
+    if watched_vs:
+        latest = max(watched_vs, key=lambda v: v.get("last_seen", 0))
+        if latest.get("last_seen", 0) >= src.get("last_seen", 0):
+            src["last_seen"] = latest.get("last_seen", now)
+            src["last_video"] = latest["id"]
+            if latest.get("last_pos") is not None:
+                src["last_pos"] = latest["last_pos"]
+
+    with locked():
+        save_source(src)
+        for sid in absorbed_ids:
+            (SOURCES / f"{sid}.json").unlink(missing_ok=True)
+    mutate_config(lambda c: c.update(focus=pid))
+
+    target_v = (
+        playlist_video(src, current_vid)
+        or next((v for v in videos if v.get("watched") and v.get("cards_status") != "done"), None)
+        or (videos[0] if not cards else None)
+    )
+    if target_v and target_v.get("cards_status") != "done":
+        generate_playlist_video_cards(pid, target_v["id"])
+        updated = load_source(pid)
+        tv = playlist_video(updated, target_v["id"]) if updated else None
+        if not current_vid and target_v["id"] == videos[0]["id"] and tv and tv.get("cards_status") == "no_subs" and len(videos) > 1:
+            if videos[1].get("cards_status") != "done":
+                generate_playlist_video_cards(pid, videos[1]["id"])
+    return load_source(pid)
 
 
 def transcript_path(sid):
@@ -415,6 +692,7 @@ def mpris_players():
                 "name": name,
                 "title": md.get("xesam:title", {}).get("data", ""),
                 "artist": " ".join(md.get("xesam:artist", {}).get("data", []) or []),
+                "url": md.get("xesam:url", {}).get("data", ""),
                 "length": md.get("mpris:length", {}).get("data", 0) / 1e6,
                 "playing": status == "Playing",
                 "pos": pos / 1e6,
@@ -435,6 +713,8 @@ def merge(intervals, new):
 
 
 def watched_seconds(src):
+    if src.get("type") == "playlist":
+        return sum(watched_seconds(v) for v in src.get("videos", []))
     return sum(b - a for a, b in src.get("watched", []))
 
 
@@ -447,14 +727,38 @@ def is_watched(src, card):
     """A card counts only if its timestamp sits inside a stretch you actually played.
     No readable timestamp means we can't tell, so it waits."""
     ts = parse_ts(card.get("ref"))
+    if src.get("type") == "playlist":
+        v = playlist_video(src, card.get("video_id"))
+        return v is not None and ts is not None and covered(v, ts)
     return ts is not None and covered(src, ts)
 
 
-def match_source(title):
-    for s in load_sources():
-        if s["type"] == "video" and norm(s["title"]) == norm(title):
-            return s
-    return None
+def match_playing(title, length=0):
+    """Return (source, playlist_video_or_None) for a currently playing title."""
+    t = norm(title)
+    if not t:
+        return None, None
+    srcs = load_sources()
+    pl_hits = []
+    for s in srcs:
+        if s.get("type") == "playlist":
+            for v in s.get("videos", []):
+                if norm(v.get("title")) == t:
+                    pl_hits.append((s, v))
+    if pl_hits:
+        if length:
+            for s, v in pl_hits:
+                if v.get("duration") and abs(v["duration"] - length) <= 5:
+                    return s, v
+        return pl_hits[0]
+    for s in srcs:
+        if s.get("type") == "video" and norm(s.get("title")) == t:
+            return s, None
+    return None, None
+
+
+def match_source(title, length=0):
+    return match_playing(title, length)[0]
 
 
 def load_source(sid):
@@ -467,7 +771,7 @@ def track(players, st):
     for p in players:
         prev = st["prev"].get(p["name"])
         st["prev"][p["name"]] = (p["title"], p["pos"], now, p["playing"])
-        src = match_source(p["title"]) if p["playing"] and p["title"] else None
+        src, vid_entry = match_playing(p["title"], p.get("length", 0)) if p["playing"] and p["title"] else (None, None)
         if src:
             st["playing"][src["id"]] = now
         if not (p["playing"] and prev and prev[3] and prev[0] == p["title"] and p["title"]):
@@ -477,15 +781,55 @@ def track(players, st):
             continue
         seg = [prev[1], p["pos"]]
         if src:
-            def upd(s, seg=seg, p=p):
-                s["watched"] = merge(s.get("watched", []), seg)
-                s["last_seen"], s["last_pos"] = now, p["pos"]
-                s["reminders"], s["dropped"] = 0, False  # you came back
-                if p["length"]:
-                    s["duration"] = p["length"]
-            mutate_source(src["id"], upd)
+            pending_segs = st["pending"].pop(p["title"], [])
+            if src.get("type") == "playlist" and vid_entry:
+                def upd(s, seg=seg, pending_segs=pending_segs, p=p, vid=vid_entry["id"]):
+                    v = playlist_video(s, vid)
+                    if not v:
+                        return
+                    for ps in pending_segs:
+                        v["watched"] = merge(v.get("watched", []), ps)
+                    v["watched"] = merge(v.get("watched", []), seg)
+                    v["last_seen"], v["last_pos"] = now, p["pos"]
+                    if p.get("length"):
+                        v["duration"] = p["length"]
+                    s["last_seen"], s["last_video"], s["last_pos"] = now, v["id"], p["pos"]
+                    s["reminders"], s["dropped"] = 0, False  # you came back
+                mutate_source(src["id"], upd)
+            else:
+                def upd(s, seg=seg, pending_segs=pending_segs, p=p):
+                    for ps in pending_segs:
+                        s["watched"] = merge(s.get("watched", []), ps)
+                    s["watched"] = merge(s.get("watched", []), seg)
+                    s["last_seen"], s["last_pos"] = now, p["pos"]
+                    s["reminders"], s["dropped"] = 0, False  # you came back
+                    if p.get("length"):
+                        s["duration"] = p["length"]
+                mutate_source(src["id"], upd)
         else:
             st["pending"][p["title"]] = merge(st["pending"].get(p["title"], []), seg)
+
+
+def maybe_playlist_cards(st):
+    """Lazily generate cards for playlist videos as soon as the user watches them."""
+    if st["working"]:
+        return
+    now = time.time()
+    best = None
+    for s in load_sources():
+        if s.get("type") != "playlist" or s.get("dropped"):
+            continue
+        for v in s.get("videos", []):
+            if watched_seconds(v) < 15:
+                continue
+            status = v.get("cards_status", "pending")
+            due = status == "pending" or (status == "failed" and now - v.get("cards_tried", 0) >= 3600)
+            if due:
+                cand = (v.get("last_seen", 0), s["id"], v["id"])
+                if best is None or cand[0] > best[0]:
+                    best = cand
+    if best:
+        background(st, generate_playlist_video_cards, best[1], best[2], True)
 
 
 # ---------- AI agents working on your projects ----------
@@ -604,7 +948,7 @@ def busy(players):
     """True when a card would interrupt: fullscreen app, or you're watching one of your videos."""
     if (hypr("activewindow") or {}).get("fullscreen") in (2, 3, True):
         return True
-    return any(p["playing"] and match_source(p["title"]) for p in players)
+    return any(p["playing"] and match_source(p["title"], p.get("length", 0)) for p in players)
 
 
 # ---------- Nub, the character ----------
@@ -637,9 +981,16 @@ def notify(title, body, actions=None, timeout_ms=25_000, mood="fact"):
         return None
 
 
-def open_video(src, ts):
-    subprocess.Popen(["xdg-open", f"{src['url']}&t={int(ts)}s"],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def open_video(src, ts, card=None, video_url=None):
+    url = video_url
+    if not url:
+        if src.get("type") == "playlist" and card and card.get("video_id"):
+            url = f"https://www.youtube.com/watch?v={card['video_id']}&list={src['id']}"
+        else:
+            url = src["url"]
+    if ts is not None and ts > 0:
+        url = f"{url}{'&' if '?' in url else '?'}t={int(ts)}s"
+    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 # ---------- choosing what to show ----------
@@ -656,15 +1007,17 @@ def quiz_due(c, now):
 
 def pick_card(src):
     """(index, mode) with mode learn | quiz, or (None, None) when nothing is due.
-    For a video only the parts you have actually watched count: nothing from ahead."""
-    now, cards, video = time.time(), src["cards"], src["type"] == "video"
-    pool = [i for i, c in enumerate(cards) if not video or is_watched(src, c)]
+    For a video or playlist only the parts you have actually watched count: nothing from ahead."""
+    now, cards = time.time(), src["cards"]
+    gated = src["type"] in ("video", "playlist")
+    pool = [i for i, c in enumerate(cards) if not gated or is_watched(src, c)]
     fresh = [i for i in pool if not cards[i].get("learned")]
     due = [i for i in pool if quiz_due(cards[i], now)]
     if due and (not fresh or random.random() < 0.4):
         return min(due, key=lambda i: cards[i].get("q_last", cards[i]["learned"])), "quiz"
     if fresh:
-        return min(fresh, key=lambda i: (cards[i].get("last", 0), i)), "learn"
+        return min(fresh, key=lambda i: (cards[i].get("last", 0), cards[i].get("video_idx", 0),
+                                         parse_ts(cards[i].get("ref")) or 0, i)), "learn"
     return None, None
 
 
@@ -682,10 +1035,17 @@ def pick_source(cfg, active=()):
     return min(out, key=lambda s: s.get("last_card", 0)) if out else None
 
 
+def card_where(src, card):
+    ref = f" · {card['ref']}" if card.get("ref") else ""
+    if src.get("type") == "playlist":
+        return f"{src['title'][:25]} · #{card.get('video_idx', '?')} {card.get('video_title', '')[:25]}{ref}"
+    return f"{src['title'][:40]}{ref}"
+
+
 def show_card(src, card, mode):
     """Returns ok | knew | missed | revealed | open | snooze | ignored."""
-    ts = parse_ts(card.get("ref")) if src["type"] == "video" else None
-    where = f"{src['title'][:40]}" + (f" · {card['ref']}" if card.get("ref") else "")
+    ts = parse_ts(card.get("ref")) if src["type"] in ("video", "playlist") else None
+    where = card_where(src, card)
     watch = {"open": f"Watch at {fmt_ts(ts)}"} if ts is not None else {}
     say = random.choice(VOICE[mode])
     example = f"\n\ne.g. {card['example']}" if card.get("example") else ""
@@ -694,7 +1054,7 @@ def show_card(src, card, mode):
     title, body = card["title"], f"{say} {card['body']}{example}\n\n{where}"
     choice = notify(title, body, {"ok": "Got it", **watch, "snooze": "Snooze 1h"}, mood="fact")
     if choice == "open":
-        open_video(src, ts)
+        open_video(src, ts, card=card)
         return "ok"
     return choice or "ignored"
 
@@ -708,15 +1068,15 @@ def self_grade(src, card, ts, where, watch, example):
     elif choice == "missed":
         notify(random.choice(VOICE["missed"]), "", timeout_ms=4000, mood="fact")
     elif choice == "open":
-        open_video(src, ts)
+        open_video(src, ts, card=card)
         return "missed"
     return choice or "revealed"
 
 
-def result(src, ts, title, body, watch, good):
+def result(src, ts, title, body, watch, good, card=None):
     """The verdict on your answer, with a way back into the video."""
     if notify(title, body, {"ok": "OK", **watch}, mood="cheer" if good else "question") == "open":
-        open_video(src, ts)
+        open_video(src, ts, card=card)
 
 
 def ask_quiz(src, card, ts, say, where, watch, example):
@@ -736,7 +1096,7 @@ def ask_quiz(src, card, ts, say, where, watch, example):
             ok = choice == letters[right].lower()
             title = random.choice(VOICE["knew"]) if ok else f"Not quite: it's {letters[right]}"
             result(src, ts, title, f"{letters[right]}) {shown[right]}\n{card['answer']}{example}\n\n{where}",
-                   watch, ok)
+                   watch, ok, card=card)
             return "knew" if ok else "missed"
     else:
         choice = notify(say, f"{card['question']}\n\n{where}",
@@ -753,7 +1113,8 @@ def ask_quiz(src, card, ts, say, where, watch, example):
     if verdict is None:
         return self_grade(src, card, ts, where, watch, example)
     title = {"right": random.choice(VOICE["knew"]), "partly": "Partly right", "wrong": "Not quite"}[verdict]
-    result(src, ts, title, f"{feedback}\n\nAnswer: {card['answer']}{example}\n\n{where}", watch, verdict == "right")
+    result(src, ts, title, f"{feedback}\n\nAnswer: {card['answer']}{example}\n\n{where}",
+           watch, verdict == "right", card=card)
     return {"right": "knew", "partly": "revealed", "wrong": "missed"}[verdict]
 
 
@@ -831,36 +1192,82 @@ RETURN_GAPS = [86400, 3 * 86400, 7 * 86400]  # 1, 3 and 7 days, then never again
 RETURN_MIN_GAP = 20 * 3600                   # at most one of these a day, across all videos
 
 
+def playlist_return_target(src):
+    """For a playlist, return ('resume', idx, v, None) or ('next', idx, v, nxt_v) or None."""
+    watched_vs = [(i, v) for i, v in enumerate(src.get("videos", []), 1) if v.get("watched")]
+    if not watched_vs:
+        return None
+    last_vid = src.get("last_video")
+    cur = next(((i, v) for i, v in watched_vs if v["id"] == last_vid), None)
+    if cur is None:
+        cur = max(watched_vs, key=lambda iv: iv[1].get("last_seen", 0))
+    idx, v = cur
+    d = v.get("duration") or 0
+    if d and v.get("last_pos", 0) < d * 0.9:
+        return "resume", idx, v, None
+    nxt_v = next((pv for pv in src["videos"][idx:] if watched_seconds(pv) < 60), None)
+    if nxt_v:
+        return "next", idx, v, nxt_v
+    return None
+
+
 def return_candidate(cfg):
     now = time.time()
     if now - cfg.get("last_return", 0) < RETURN_MIN_GAP:
         return None
     for s in sorted(load_sources(), key=lambda s: -s.get("last_seen", 0)):
-        d, r = s.get("duration") or 0, s.get("reminders", 0)
-        if (s["type"] != "video" or s.get("dropped") or not s.get("last_seen") or not d
-                or watched_seconds(s) < 120 or s.get("last_pos", 0) >= d * 0.9 or r >= len(RETURN_GAPS)):
+        r = s.get("reminders", 0)
+        if s.get("dropped") or not s.get("last_seen") or watched_seconds(s) < 120 or r >= len(RETURN_GAPS):
             continue
-        if now - max(s["last_seen"], s.get("reminded", 0)) >= RETURN_GAPS[r]:
-            return s
+        if now - max(s["last_seen"], s.get("reminded", 0)) < RETURN_GAPS[r]:
+            continue
+        if s["type"] == "video":
+            d = s.get("duration") or 0
+            if d and s.get("last_pos", 0) < d * 0.9:
+                return s
+        elif s["type"] == "playlist":
+            if playlist_return_target(s) is not None:
+                return s
     return None
 
 
 def remind_return(src):
-    pos, d = src.get("last_pos", 0), src.get("duration") or 0
-    nxt = next((c for c in src["cards"] if (parse_ts(c.get("ref")) or 0) > pos + 5), None)
-    body = f"{src['title']}\nYou stopped at {fmt_ts(pos)} of {fmt_ts(d)}."
-    if nxt:
-        body += f"\nNext up: {nxt['title']}."
+    if src.get("type") == "playlist":
+        target = playlist_return_target(src)
+        if not target:
+            return "ignored"
+        kind, idx, v, nxt_v = target
+        if kind == "resume":
+            pos, d = v.get("last_pos", 0), v.get("duration") or 0
+            nxt = next((c for c in src["cards"]
+                        if c.get("video_id") == v["id"] and (parse_ts(c.get("ref")) or 0) > pos + 5), None)
+            body = f"{src['title']}\n#{idx}: {v['title']}\nYou stopped at {fmt_ts(pos)} of {fmt_ts(d)}."
+            if nxt:
+                body += f"\nNext up: {nxt['title']}."
+            open_label, open_ts, open_url = f"Continue at {fmt_ts(pos)}", max(0, pos - 5), v["url"]
+        else:
+            body = f"{src['title']}\nYou finished #{idx}: {v['title']}.\nNext up: #{idx + 1}: {nxt_v['title']}."
+            nxt_idx = next((i for i, pv in enumerate(src["videos"], 1) if pv["id"] == nxt_v["id"]), idx + 1)
+            if nxt_idx != idx + 1:
+                body = f"{src['title']}\nYou finished #{idx}: {v['title']}.\nNext up: #{nxt_idx}: {nxt_v['title']}."
+            open_label, open_ts, open_url = f"Start #{nxt_idx}", 0, nxt_v["url"]
+    else:
+        pos, d = src.get("last_pos", 0), src.get("duration") or 0
+        nxt = next((c for c in src["cards"] if (parse_ts(c.get("ref")) or 0) > pos + 5), None)
+        body = f"{src['title']}\nYou stopped at {fmt_ts(pos)} of {fmt_ts(d)}."
+        if nxt:
+            body += f"\nNext up: {nxt['title']}."
+        open_label, open_ts, open_url = f"Continue at {fmt_ts(pos)}", max(0, pos - 5), src["url"]
 
     def upd(s):
         s["reminders"], s["reminded"] = s.get("reminders", 0) + 1, time.time()
     mutate_source(src["id"], upd)
     mutate_config(lambda c: c.update(last_return=time.time()))
     choice = notify(random.choice(VOICE["return"]), body,
-                    {"open": f"Continue at {fmt_ts(pos)}", "later": "Not now", "done": "I'm done with it"},
+                    {"open": open_label, "later": "Not now", "done": "I'm done with it"},
                     mood="wave")
     if choice == "open":
-        open_video(src, max(0, pos - 5))
+        open_video(src, open_ts, video_url=open_url)
     elif choice == "done":
         mutate_source(src["id"], lambda s: s.update(dropped=True))
     return choice or "ignored"
@@ -868,11 +1275,87 @@ def remind_return(src):
 
 # ---------- adding ----------
 
-YT = r"https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?\S*v=|shorts/|live/)|youtu\.be/)[\w-]{6,}\S*"
+YT = r"https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?\S*v=|playlist\?\S*list=|shorts/|live/)|youtu\.be/)[\w-]{6,}\S*"
+
+BROWSER_HISTORY_PATTERNS = [
+    ("chromium", "~/.config/chromium/*/History"),
+    ("chromium", "~/.config/google-chrome/*/History"),
+    ("chromium", "~/.config/BraveSoftware/Brave-Browser/*/History"),
+    ("chromium", "~/.config/vivaldi/*/History"),
+    ("chromium", "~/.config/microsoft-edge/*/History"),
+    ("chromium", "~/.config/helium/*/History"),
+    ("chromium", "~/.var/app/*/config/*/*/History"),
+    ("firefox", "~/.mozilla/firefox/*/places.sqlite"),
+    ("firefox", "~/.config/mozilla/firefox/*/places.sqlite"),
+    ("firefox", "~/.zen/*/places.sqlite"),
+    ("firefox", "~/.librewolf/*/places.sqlite"),
+    ("firefox", "~/.var/app/org.mozilla.firefox/.mozilla/firefox/*/places.sqlite"),
+    ("firefox", "~/.var/app/app.zen_browser.zen/.zen/*/places.sqlite"),
+]
 
 
-def add_target(target, watched=None):
+def clean_browser_yt_title(t):
+    t = re.sub(r"^\(\d+\)\s*", "", t or "")
+    t = re.sub(r"\s*-\s*YouTube\s*$", "", t, flags=re.I)
+    return norm(t)
+
+
+def find_browser_youtube_url(vid=None, title=None, max_age=7200):
+    """Best-effort lookup of a recently visited YouTube watch URL (with ?list=...) from local browser history."""
+    if not vid and not title:
+        return None
+    now = time.time()
+    candidates = []
+    for kind, pattern in BROWSER_HISTORY_PATTERNS:
+        expanded = Path(pattern).expanduser()
+        for p in expanded.parent.parent.glob(f"{expanded.parent.name}/{expanded.name}") if "*" in str(expanded) else [expanded]:
+            try:
+                if not p.is_file() or p.stat().st_size > 200 * 1024 * 1024:
+                    continue
+                wal = Path(f"{p}-wal")
+                mtime = max(p.stat().st_mtime, wal.stat().st_mtime if wal.exists() else 0)
+                if now - mtime <= max_age:
+                    candidates.append((mtime, kind, p))
+            except OSError:
+                continue
+    candidates.sort(key=lambda x: -x[0])
+    target_title = norm(title) if title else ""
+    for _, kind, db_path in candidates:
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                dst = Path(tmp) / db_path.name
+                shutil.copy2(db_path, dst)
+                for suf in ("-wal", "-shm"):
+                    side = Path(f"{db_path}{suf}")
+                    if side.exists():
+                        shutil.copy2(side, Path(f"{dst}{suf}"))
+                if kind == "chromium":
+                    cutoff = int((now + 11644473600 - max_age) * 1_000_000)
+                    sql = ("SELECT url, title FROM urls WHERE last_visit_time >= ? "
+                           "AND (url LIKE '%youtube.com/watch%' OR url LIKE '%youtu.be/%') "
+                           "ORDER BY last_visit_time DESC LIMIT 40")
+                else:
+                    cutoff = int((now - max_age) * 1_000_000)
+                    sql = ("SELECT url, title FROM moz_places WHERE last_visit_date >= ? "
+                           "AND (url LIKE '%youtube.com/watch%' OR url LIKE '%youtu.be/%') "
+                           "ORDER BY last_visit_date DESC LIMIT 40")
+                with contextlib.closing(sqlite3.connect(f"file:{dst}?mode=ro", uri=True)) as conn:
+                    rows = conn.execute(sql, (cutoff,)).fetchall()
+            for row_url, row_title in rows:
+                if vid and parse_youtube_url(row_url)[1] == vid:
+                    return row_url
+                if target_title and clean_browser_yt_title(row_title) == target_title:
+                    return row_url
+        except Exception:
+            continue
+    return None
+
+
+def add_target(target, watched=None, allow_playlist=True, pending_map=None):
     if re.match(r"https?://", target):
+        pid, vid = parse_youtube_url(target)
+        if allow_playlist and pid:
+            return add_playlist(target, current_vid=vid, watched=watched, pending_map=pending_map)
         src = add_video(target)
     elif Path(target).expanduser().is_dir():
         src = add_project(target)
@@ -896,16 +1379,21 @@ def add_target(target, watched=None):
     return src
 
 
-def add_quietly(target, watched=None):
+def add_quietly(target, watched=None, allow_playlist=True, pending_map=None):
     """Add from a background context; report through notifications instead of the terminal."""
-    what = "the video" if str(target).startswith("http") else "your code"
+    is_pl = allow_playlist and str(target).startswith("http") and parse_youtube_url(target)[0]
+    what = "the playlist" if is_pl else "the video" if str(target).startswith("http") else "your code"
     notify(f"Reading {what}...", "Cards will be ready in about a minute.", timeout_ms=6000, mood="fact")
     try:
-        src = add_target(target, watched)
+        src = add_target(target, watched, allow_playlist=allow_playlist, pending_map=pending_map)
     except SystemExit as e:
         notify("Couldn't add that", str(e)[:200], mood="question")
         return
-    notify("Ready!", f"{len(src['cards'])} cards from\n{src['title']}", timeout_ms=8000, mood="cheer")
+    if src["type"] == "playlist":
+        notify("Ready!", f"{len(src['videos'])} videos in {src['title']}\n{len(src['cards'])} cards ready — more as you watch.",
+               timeout_ms=8000, mood="cheer")
+    else:
+        notify("Ready!", f"{len(src['cards'])} cards from\n{src['title']}", timeout_ms=8000, mood="cheer")
 
 
 def resolve_youtube(title, artist, length):
@@ -957,19 +1445,69 @@ def is_educational(p, url):
 
 
 def offer(p, st):
-    url = resolve_youtube(p["title"], p["artist"], p["length"])
-    learn, why = is_educational(p, url)
+    mpris_url = p.get("url") or ""
+    if not ("youtube.com" in mpris_url or "youtu.be" in mpris_url):
+        mpris_url = ""
+    browser_url = "" if mpris_url else (find_browser_youtube_url(title=p["title"]) or "")
+    best_url = mpris_url or browser_url
+    if not best_url:
+        resolved = resolve_youtube(p["title"], p["artist"], p["length"])
+        if resolved:
+            _, rvid = parse_youtube_url(resolved)
+            best_url = find_browser_youtube_url(vid=rvid) or resolved
+    pid, vid = parse_youtube_url(best_url) if best_url else (None, None)
+    video_url = f"https://www.youtube.com/watch?v={vid}" if vid else best_url
+
+    if pid:
+        existing_pl = load_source(pid)
+        if existing_pl:
+            if vid and not playlist_video(existing_pl, vid):
+                try:
+                    add_playlist(best_url, current_vid=vid, pending_map=st["pending"])
+                except SystemExit:
+                    pass
+            return
+        if f"playlist:{pid}" in load_config()["offered"]:
+            return
+
+    learn, why = is_educational(p, video_url)
     print(f"offer check: {p['title'][:60]!r} -> {'offer' if learn else 'skip'} ({why})", flush=True)
     if not learn:
         return
+
+    if pid:
+        try:
+            pid, pl_title, pl_videos = _fetch_playlist(f"https://www.youtube.com/playlist?list={pid}")
+        except RuntimeError:
+            pid = None
+        else:
+            choice = notify(
+                "Want me to quiz you on this playlist?",
+                f"{pl_title} ({len(pl_videos)} videos)\nWatching: {p['title']}\n\n"
+                "Facts and quizzes from everything you watch across it.",
+                {"playlist": "Whole playlist", "video": "Just this video", "no": "No"},
+                mood="question",
+            )
+            if choice == "playlist":
+                target_url = f"https://www.youtube.com/watch?v={vid}&list={pid}" if vid else f"https://www.youtube.com/playlist?list={pid}"
+                add_quietly(target_url, pending_map=st["pending"])
+            elif choice == "video":
+                if not video_url:
+                    notify("Couldn't find the link", "Copy the video link, then press Super + Alt + N.", mood="question")
+                    return
+                add_quietly(video_url, watched=st["pending"].pop(p["title"], None), allow_playlist=False)
+            elif choice == "no":
+                mutate_config(lambda c: c.update(offered=(c["offered"] + [f"playlist:{pid}"])[-200:]))
+            return
+
     choice = notify("Want me to quiz you on this?", f"{p['title']}\n\nShort facts and questions as you go.",
                     {"yes": "Yes, nudge me", "no": "No"}, mood="question")
     if choice != "yes":
         return
-    if not url:
+    if not video_url:
         notify("Couldn't find the link", "Copy the video link, then press Super + Alt + N.", mood="question")
         return
-    add_quietly(url, st["pending"].pop(p["title"], None))
+    add_quietly(video_url, st["pending"].pop(p["title"], None), allow_playlist=False)
 
 
 def maybe_offer(players, st, cfg):
@@ -978,7 +1516,7 @@ def maybe_offer(players, st, cfg):
         t = p["title"]
         if not (p["playing"] and t and p["length"] >= 300) or t in cfg["offered"]:
             continue
-        if sum(b - a for a, b in st["pending"].get(t, [])) < 120 or match_source(t):
+        if sum(b - a for a, b in st["pending"].get(t, [])) < 120 or match_source(t, p.get("length", 0)):
             continue
         if not any(norm(t) in norm(c.get("title")) and "youtube" in norm(c.get("title"))
                    for c in hypr("clients") or []):
@@ -1021,12 +1559,12 @@ class Style:
 
 
 def test_source(key):
-    """The named source, else the video you watched most recently, else the focus."""
+    """The named source, else the video/playlist you watched most recently, else the focus."""
     if key:
         return find_source(key)
-    srcs = [s for s in load_sources() if s["cards"] and (s["type"] != "video" or s.get("watched"))]
+    srcs = [s for s in load_sources() if has_watched(s) and (s["cards"] or s["type"] == "playlist")]
     if not srcs:
-        sys.exit("Nothing to test you on yet. Add a video and watch some of it: nudge add <url>")
+        sys.exit("Nothing to test you on yet. Add a video or playlist and watch some of it: nudge add <url>")
     seen = [s for s in srcs if s.get("last_seen")]
     if seen:
         return max(seen, key=lambda s: s["last_seen"])
@@ -1035,7 +1573,34 @@ def test_source(key):
 
 
 def watched_material(src):
-    """(transcript lines you played, notes from the cards you reached). Never anything ahead."""
+    """(transcript lines or playlist lecture segments you played, notes from reached cards). Never anything ahead."""
+    if src["type"] == "playlist":
+        cards = [c for c in src["cards"] if is_watched(src, c)]
+        segments, fetched_any = [], False
+        for idx, v in enumerate(src.get("videos", []), 1):
+            if not v.get("watched"):
+                continue
+            p = transcript_path(v["id"])
+            if not p.exists():
+                if not fetched_any:
+                    print(f"{Style.dim}Fetching missing transcripts (only the first time)...{Style.end}", flush=True)
+                    fetched_any = True
+                try:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(_fetch_transcript(f"https://www.youtube.com/watch?v={v['id']}")[3])
+                except (NoSubtitlesError, RuntimeError, SystemExit) as e:
+                    print(f"{Style.dim}No transcript for #{idx} ({e}); using cards only.{Style.end}")
+            if p.exists():
+                v_lines = [ln for ln in p.read_text().splitlines()
+                           if (ts := parse_ts(ln[:12])) is not None and covered(v, ts, tail=15)]
+                if v_lines:
+                    segments.append((idx, v["title"], v_lines))
+        notes = "\n".join(
+            f"- [#{c.get('video_idx', '?')} {c.get('video_title', '')[:35]} · {c.get('ref', '')}] "
+            f"{c['title']}: {c['body']} {c.get('example', '')}".rstrip()
+            for c in cards
+        )
+        return segments, notes
     if src["type"] != "video":
         cards, lines = src["cards"], []
     else:
@@ -1057,15 +1622,76 @@ def watched_material(src):
     return lines, notes
 
 
+def playlist_transcript_sample(segments, budget=CHUNK_CHARS):
+    """Combine watched lecture transcripts, sampling across multiple lectures if total exceeds budget."""
+    if not segments:
+        return ""
+    blocks = [f"## Lecture #{idx}: {title}\n" + "\n".join(v_lines) for idx, title, v_lines in segments]
+    if sum(len(b) + 2 for b in blocks) <= budget:
+        return "\n\n".join(blocks)
+    per_lec = max(4000, budget // max(2, min(len(segments), 4)))
+    sliced = []
+    for idx, title, v_lines in segments:
+        lec_chunks = list(chunks("\n".join(v_lines), per_lec))
+        random.shuffle(lec_chunks)
+        sliced.append((idx, title, lec_chunks))
+    random.shuffle(sliced)
+    out, used = [], 0
+    while sliced and used < budget:
+        nxt = []
+        for idx, title, lec_chunks in sliced:
+            if not lec_chunks or used >= budget:
+                continue
+            piece = f"## Lecture #{idx}: {title} (excerpt)\n{lec_chunks.pop(0)}"
+            if used + len(piece) <= budget or not out:
+                out.append(piece)
+                used += len(piece) + 2
+            if lec_chunks:
+                nxt.append((idx, title, lec_chunks))
+        sliced = nxt
+    return "\n\n".join(out)
+
+
+def playlist_ref_allowed(src, ref):
+    """Verify that a generated question ref only cites watched lectures and watched timestamps."""
+    nums = [int(x) for x in re.findall(r"#(\d+)", str(ref or ""))]
+    ts = parse_ts(ref)
+    videos = src.get("videos", [])
+    if nums:
+        for n in nums:
+            if n < 1 or n > len(videos) or not videos[n - 1].get("watched"):
+                return False
+        if len(nums) == 1 and ts is not None:
+            if not covered(videos[nums[0] - 1], ts):
+                return False
+        return True
+    if ts is not None:
+        return any(covered(v, ts) for v in videos if v.get("watched"))
+    return True
+
+
 def make_questions(src, lines, notes, avoid, n=TEST_BATCH):
-    video = src["type"] == "video"
-    parts = list(chunks("\n".join(lines), CHUNK_CHARS))
+    kind = src["type"]
     material = f"# KEY POINTS\n{notes}\n" if notes else ""
-    if parts:  # a long watched stretch: a different slice each batch
-        material += f"\n# TRANSCRIPT OF THE PART WATCHED SO FAR\n{random.choice(parts)}"
-    prompt = TEST_RULES.format(
-        n=n, ref_hint='the nearest [m:ss] timestamp, e.g. "12:30"' if video else 'the file path')
-    prompt += f"\nThe material is from {'the video' if video else 'the code project'} \"{src['title']}\"."
+    if kind == "playlist":
+        sample = playlist_transcript_sample(lines, CHUNK_CHARS)
+        if sample:
+            material += f"\n# TRANSCRIPT OF WATCHED LECTURES SO FAR\n{sample}"
+        prompt = TEST_RULES.format(
+            n=n,
+            ref_hint='lecture number and nearest [m:ss] timestamp, e.g. "#2 12:30" (or "#1 & #3" when connecting multiple lectures)',
+        )
+        prompt += (f'\nThe material is from the playlist "{src["title"]}". '
+                   "Draw questions from across all the watched lectures shown below, "
+                   "including questions that connect or compare concepts across lectures when natural.")
+    else:
+        video = kind == "video"
+        parts = list(chunks("\n".join(lines), CHUNK_CHARS))
+        if parts:  # a long watched stretch: a different slice each batch
+            material += f"\n# TRANSCRIPT OF THE PART WATCHED SO FAR\n{random.choice(parts)}"
+        prompt = TEST_RULES.format(
+            n=n, ref_hint='the nearest [m:ss] timestamp, e.g. "12:30"' if video else 'the file path')
+        prompt += f"\nThe material is from {'the video' if video else 'the code project'} \"{src['title']}\"."
     if avoid:
         prompt += ("\nAlready asked; do not repeat these or ask the same thing in other words:\n"
                    + "\n".join(f"- {q}" for q in avoid[-80:]))
@@ -1074,9 +1700,13 @@ def make_questions(src, lines, notes, avoid, n=TEST_BATCH):
         q["question"] = str(q.get("question") or "").strip()
         if not q["question"]:
             continue
-        ts = parse_ts(q.get("ref")) if video else None
-        if ts is not None and not covered(src, ts):
-            continue  # the agent wandered past where you are
+        if kind == "playlist":
+            if not playlist_ref_allowed(src, q.get("ref")):
+                continue
+        elif kind == "video":
+            ts = parse_ts(q.get("ref"))
+            if ts is not None and not covered(src, ts):
+                continue  # the agent wandered past where you are
         if q.get("type") == "mcq":
             ch = valid_choices(q)
             if not ch:
@@ -1168,6 +1798,9 @@ def run_test(src):
     if src["type"] == "video":
         upto = max(b for _, b in src["watched"])
         print(f"Only about what you've watched: {fmt_ts(watched_seconds(src))} of it, up to {fmt_ts(upto)}.")
+    elif src["type"] == "playlist":
+        watched_vids = sum(1 for v in src.get("videos", []) if v.get("watched"))
+        print(f"Only about what you've watched: {watched_vids} of {len(src['videos'])} lectures ({fmt_ts(watched_seconds(src))} total).")
     print(f"{S.dim}Choices: type the letter. Open questions: type your answer. "
           f"'skip' to pass, 'stop' or 'enough' to finish.{S.end}")
     feed = Feed(lambda avoid: make_questions(src, lines, notes, avoid))
@@ -1370,6 +2003,7 @@ def cmd_run(a):
             maybe_offer(players, st, cfg)
             active = watch_agents(st)
             maybe_project(st, cfg, active)
+            maybe_playlist_cards(st)
             job = None
             if not (st["showing"] or now < cfg["paused_until"] or now - st["last_shown"] < 60 or busy(players)):
                 # You stopped one of your videos 90s ago: best moment to ask about it.
@@ -1396,23 +2030,76 @@ def cmd_run(a):
 
 # ---------- commands ----------
 
+def clipboard_youtube_url():
+    """Return a YouTube video or playlist URL from the Wayland clipboard, or None."""
+    try:
+        clip = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(YT, clip)
+    return m.group(0).rstrip(").,;>\"'") if m else None
+
+
 def cmd_add(a):
-    src = add_target(a.target)
-    print(f"Added '{src['title']}' with {len(src['cards'])} cards. It is now the focus.")
+    target = a.target
+    if target == "-":
+        if not sys.stdin.isatty():
+            target = sys.stdin.read().strip()
+        else:
+            try:
+                target = input("Paste YouTube URL or project path: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                sys.exit("\nCancelled.")
+    elif not target:
+        if not sys.stdin.isatty():
+            target = sys.stdin.read().strip()
+        else:
+            url = clipboard_youtube_url()
+            if url:
+                print(f"From clipboard: {url}")
+                target = url
+            else:
+                try:
+                    target = input("Paste YouTube URL or project path: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    sys.exit("\nCancelled.")
+    target = (target or "").strip().strip("'\"")
+    if not target:
+        sys.exit("No URL or path given.")
+    src = add_target(target, allow_playlist=not a.no_playlist)
+    if src["type"] == "playlist":
+        ready = sum(1 for v in src["videos"] if v.get("cards_status") == "done")
+        print(f"Added playlist '{src['title']}' ({len(src['videos'])} videos, {len(src['cards'])} cards from {ready} video(s)). It is now the focus.")
+    else:
+        print(f"Added '{src['title']}' with {len(src['cards'])} cards. It is now the focus.")
 
 
 def cmd_add_clipboard(a):
-    clip = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True).stdout
-    m = re.search(YT, clip)
-    if not m:
-        notify("Nothing to add", "No YouTube link in the clipboard. Copy the video link first.", mood="question")
+    url = clipboard_youtube_url()
+    if not url:
+        notify("Nothing to add", "No YouTube link in the clipboard. Copy the video or playlist link first.", mood="question")
         return
-    add_quietly(m.group(0))
+    add_quietly(url)
 
 
 def cmd_next(a):
     cfg = load_config()
-    src = find_source(a.source) if a.source else pick_source(cfg, set(running_agents()))
+    if a.source:
+        src = find_source(a.source)
+    else:
+        src = pick_source(cfg, set(running_agents()))
+        if not src:
+            # If the focus/recent playlist has watched videos whose cards haven't been generated yet, do it now.
+            for s in load_sources():
+                if s.get("type") == "playlist" and not s.get("dropped") and (s["id"] == cfg.get("focus") or time.time() - s.get("last_seen", 0) < 2 * 86400):
+                    if any(watched_seconds(v) >= 15 and v.get("cards_status", "pending") == "pending" for v in s.get("videos", [])):
+                        src = s
+                        break
+    if src and src.get("type") == "playlist" and pick_card(src)[0] is None:
+        for v in src.get("videos", []):
+            if watched_seconds(v) >= 15 and v.get("cards_status", "pending") == "pending":
+                generate_playlist_video_cards(src["id"], v["id"])
+        src = load_source(src["id"])
     if not src or deliver(src) == "empty":
         notify("All caught up!", "Nothing new from what you've watched. Watch a bit more, "
                "or I'll quiz you later.", timeout_ms=6000, mood="cheer")
@@ -1429,6 +2116,11 @@ def cmd_list(a):
         if s["type"] == "video":
             w, d = watched_seconds(s), s.get("duration") or 0
             prog += f", watched {fmt_ts(w)}" + (f" of {fmt_ts(d)} ({w / d:.0%})" if d else "")
+            prog += ", marked done" if s.get("dropped") else ""
+        elif s["type"] == "playlist":
+            w = watched_seconds(s)
+            wv = sum(1 for v in s.get("videos", []) if v.get("watched"))
+            prog += f", {wv}/{len(s.get('videos', []))} videos, watched {fmt_ts(w)}"
             prog += ", marked done" if s.get("dropped") else ""
         print(f"{'*' if s['id'] == cfg.get('focus') else ' '} {s['id']:<12} {s['title'][:45]:<45} {prog}")
     agents = running_agents()
@@ -1448,15 +2140,22 @@ def cmd_rm(a):
     src = find_source(a.source)
     (SOURCES / f"{src['id']}.json").unlink()
     transcript_path(src["id"]).unlink(missing_ok=True)
+    if src.get("type") == "playlist":
+        for v in src.get("videos", []):
+            transcript_path(v["id"]).unlink(missing_ok=True)
     print(f"Removed {src['title']}")
 
 
 def cmd_cards(a):
     src = find_source(a.source)
+    if src.get("type") == "playlist":
+        indexed = sum(1 for v in src.get("videos", []) if v.get("cards_status") == "done")
+        print(f"{src['title']} ({indexed}/{len(src.get('videos', []))} videos have cards)")
     for i, c in enumerate(src["cards"]):
         flag = ("learned" if c.get("learned") else
-                "watched" if src["type"] == "video" and is_watched(src, c) else "")
-        print(f"{i + 1:>3}. {c['title']}  ({c.get('ref', '')}) {flag}\n      {c['body']}")
+                "watched" if src["type"] in ("video", "playlist") and is_watched(src, c) else "")
+        ref = f"#{c['video_idx']} {c.get('ref', '')}".strip() if src.get("type") == "playlist" else c.get("ref", "")
+        print(f"{i + 1:>3}. {c['title']}  ({ref}) {flag}\n      {c['body']}")
         if c.get("example"):
             print(f"      e.g. {c['example']}")
         if c.get("question"):
@@ -1475,16 +2174,27 @@ def cmd_resume(a):
 
 
 def cmd_agent(a):
+    args = a.args
+    if not args:
+        name = None
+    elif len(args) == 2 and args[0] == "set":
+        name = args[1]
+    elif len(args) == 1 and args[0] != "set":
+        name = args[0]
+    else:
+        sys.exit(f"Usage: nudge agent set <{' | '.join(AGENTS)}>")
+
     if a.cmd_string:
         mutate_config(lambda c: c.update(agent_cmd=a.cmd_string, agent=None))
-    elif a.name:
-        if a.name not in AGENTS:
-            sys.exit(f"Unknown agent '{a.name}'. Choose from: {', '.join(AGENTS)} or use --cmd.")
-        mutate_config(lambda c: c.update(agent=a.name, agent_cmd=None))
-    if a.cmd_string or a.name:
+    elif name:
+        if name not in AGENTS:
+            sys.exit(f"Unknown agent '{name}'. Choose from: {', '.join(AGENTS)} or use --cmd.")
+        mutate_config(lambda c: c.update(agent=name, agent_cmd=None))
+    if a.cmd_string or name:
         systemctl("try-restart", "nudge.service")
     cfg = load_config()
-    current = "custom" if cfg.get("agent_cmd") else agent_command(cfg)[0]
+    current = "custom" if cfg.get("agent_cmd") else (
+        cfg.get("agent") or next((n for n, c in AGENTS.items() if shutil.which(c[0])), None))
     for n, c in AGENTS.items():
         have = "installed" if shutil.which(c[0]) else "not installed"
         print(f"{'*' if n == current else ' '} {n:<12} {have}")
@@ -1534,7 +2244,9 @@ def main():
         s.set_defaults(fn=fn)
 
     opt = {"nargs": "?"}
-    cmd("add", cmd_add, "add a YouTube video URL or a project directory", ("target", {}))
+    cmd("add", cmd_add, "add a YouTube video/playlist URL or a project directory",
+        ("target", {"nargs": "?", "help": "YouTube URL or project dir (omit to use clipboard or paste interactively)"}),
+        ("--no-playlist", {"action": "store_true", "help": "add only the single video even if the URL has a playlist"}))
     cmd("add-clipboard", cmd_add_clipboard, "add the YouTube link currently in the clipboard")
     cmd("next", cmd_next, "show a card now", ("source", opt))
     cmd("testme", cmd_testme, "quiz yourself on what you've watched, until you say stop",
@@ -1546,7 +2258,7 @@ def main():
     cmd("pause", cmd_pause, "no cards for a while (default 1h)", ("duration", {"nargs": "?", "default": "1h"}))
     cmd("resume", cmd_resume, "end a pause or snooze")
     cmd("agent", cmd_agent, "show or choose the AI agent that writes the cards",
-        ("name", {"nargs": "?", "help": " | ".join(AGENTS)}),
+        ("args", {"nargs": "*", "metavar": "[set] <name>", "help": f"set <{' | '.join(AGENTS)}>"}),
         ("--cmd", {"dest": "cmd_string", "metavar": "COMMAND",
                    "help": "your own command; gets the prompt on stdin, or in a file if it contains {file}"}),
         ("--test", {"action": "store_true", "help": "send a one-word test prompt"}))
